@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test scanner farmaci</title>
+<style>video{width:100%;max-height:50vh}pre{white-space:pre-wrap;word-break:break-all}</style>
+</head>
+<body>
+<p><b>1. File CSV AIFA</b><br><input type="file" id="csv" accept=".csv,text/csv"></p>
+<pre id="info">Nessun file caricato.</pre>
+<p><b>2. Scansione</b><br>
+<button id="start">Avvia fotocamera</button> <button id="stop">Ferma</button></p>
+<video id="video" playsinline muted></video>
+<p>Oppure scrivi il codice AIC: <input id="manual" inputmode="numeric" maxlength="9"> <button id="search">Cerca</button></p>
+<pre id="out"></pre>
+
+<script>
+// ---- Decodifica ----
+const B32 = '0123456789BCDFGHJKLMNPQRSTUVWXYZ';
+
+// Code 32 (bollino): viene letto come Code 39 di 6 caratteri
+function code32ToAic(text) {
+  const t = text.replace(/\*/g, '').toUpperCase();
+  if (/^A?\d{9}$/.test(t)) return t.slice(-9);
+  if (t.length !== 6) return null;
+  let n = 0;
+  for (const c of t) {
+    const v = B32.indexOf(c);
+    if (v < 0) return null;
+    n = n * 32 + v;
+  }
+  const s = String(n).padStart(9, '0');
+  return s.length === 9 ? s : null;
+}
+
+// Data Matrix in formato GS1
+function parseGs1(raw) {
+  let s = raw.replace(/^\]d2/, '').replace(/^\x1d/, '');
+  const f = {};
+  const fixed = { '01': 14, '17': 6, '11': 6 };
+  while (s.length) {
+    let ai = s.slice(0, 2), len = 2;
+    if (/^71/.test(ai)) { ai = s.slice(0, 3); len = 3; }
+    else if (!['01', '17', '11', '10', '21'].includes(ai)) break;
+    s = s.slice(len);
+    let value;
+    if (fixed[ai]) { value = s.slice(0, fixed[ai]); s = s.slice(fixed[ai]); }
+    else {
+      const i = s.indexOf('\x1d');
+      value = i < 0 ? s : s.slice(0, i);
+      s = i < 0 ? '' : s.slice(i);
+    }
+    f[ai] = value;
+    s = s.replace(/^\x1d/, '');
+  }
+  return f;
+}
+
+// ---- CSV ----
+let headers = [], index = new Map();
+
+function splitLine(line, sep) {
+  const out = []; let cur = '', q = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '"') {
+      if (q && line[i + 1] === '"') { cur += '"'; i++; } else q = !q;
+    } else if (c === sep && !q) { out.push(cur); cur = ''; }
+    else cur += c;
+  }
+  out.push(cur);
+  return out.map(x => x.trim());
+}
+
+function loadCsv(text) {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
+  const sep = [';', ',', '\t', '|'].sort((a, b) => lines[0].split(b).length - lines[0].split(a).length)[0];
+  headers = splitLine(lines[0], sep);
+  let col = headers.findIndex(h => /aic/i.test(h) && /cod/i.test(h));
+  if (col < 0) col = headers.findIndex(h => /aic/i.test(h));
+  index = new Map();
+  if (col >= 0) {
+    for (const line of lines.slice(1)) {
+      const row = splitLine(line, sep);
+      const code = (row[col] || '').replace(/\D/g, '');
+      if (code) index.set(code.padStart(9, '0'), row);
+    }
+  }
+  return { rows: lines.length - 1, col };
+}
+
+function describe(aic) {
+  if (!index.size) return 'Carica prima il file CSV.';
+  const row = index.get(aic);
+  if (!row) return 'NON TROVATO nel file.';
+  return headers.map((h, i) => h + ': ' + (row[i] || '')).join('\n');
+}
+
+// ---- Risultato ----
+function handle(format, raw) {
+  let text = 'Formato: ' + format + '\nTesto letto: ' + raw.replace(/\x1d/g, '<GS>') + '\n';
+  let aic = null;
+  if (format === 'data_matrix') {
+    const f = parseGs1(raw);
+    text += 'Campi: ' + JSON.stringify(f) + '\n';
+    if (f['17']) text += 'Scadenza (AAMMGG): ' + f['17'] + '\n';
+    aic = Object.keys(f).filter(k => k.startsWith('71'))
+      .map(k => f[k].replace(/^A/, '')).find(v => /^\d{9}$/.test(v)) || null;
+    if (!aic) {
+      // ipotesi: cerco 9 cifre del testo presenti nel file
+      for (let i = 0; i + 9 <= raw.length; i++) {
+        const p = raw.slice(i, i + 9);
+        if (index.has(p)) { aic = p; text += '(AIC trovato per tentativi, da verificare)\n'; break; }
+      }
+    }
+  } else {
+    aic = code32ToAic(raw);
+  }
+  text += aic ? 'AIC: ' + aic + '\n\n' + describe(aic) : 'AIC non riconosciuto.';
+  out.textContent = text;
+}
+
+// ---- Fotocamera ----
+let stream = null, running = false;
+
+function stop() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+}
+
+async function start() {
+  if (!('BarcodeDetector' in window)) {
+    out.textContent = 'Questo browser non ha il lettore di codici. Usa Chrome su Android.';
+    return;
+  }
+  stop();
+  try {
+    const supported = await BarcodeDetector.getSupportedFormats();
+    const formats = ['code_39', 'data_matrix'].filter(f => supported.includes(f));
+    if (!formats.length) { out.textContent = 'Formati non supportati: ' + supported.join(', '); return; }
+    const detector = new BarcodeDetector({ formats });
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }
+    });
+    video.srcObject = stream;
+    await video.play();
+    running = true;
+    out.textContent = 'Inquadra un codice alla volta. Formati attivi: ' + formats.join(', ');
+    while (running) {
+      const codes = await detector.detect(video);
+      if (codes.length && running) { handle(codes[0].format, codes[0].rawValue); stop(); break; }
+      await new Promise(r => setTimeout(r, 200));
+    }
+  } catch (e) {
+    stop();
+    out.textContent = 'Errore: ' + e.name + ' - ' + e.message;
+  }
+}
+
+const $ = id => document.getElementById(id);
+const video = $('video'), out = $('out');
+$('start').onclick = start;
+$('stop').onclick = stop;
+$('search').onclick = () => {
+  const aic = $('manual').value.replace(/\D/g, '').padStart(9, '0');
+  out.textContent = 'AIC: ' + aic + '\n\n' + describe(aic);
+};
+$('csv').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const buf = await file.arrayBuffer();
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+  catch { text = new TextDecoder('windows-1252').decode(buf); }
+  const r = loadCsv(text);
+  $('info').textContent = 'Righe: ' + r.rows + '\nColonne: ' + headers.join(' | ') +
+    (r.col < 0 ? '\nATTENZIONE: nessuna colonna AIC trovata.' : '\nCodici indicizzati: ' + index.size);
+};
+</script>
+</body>
+</html>
